@@ -1,0 +1,44 @@
+<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Painel Admin — Lago Azul</title>
+<style>
+body{margin:0;font-family:system-ui,sans-serif;background:#f3f6fa;color:#1c2733}
+header{background:#0b4f8a;color:#fff;padding:14px 20px;display:flex;justify-content:space-between}
+main{padding:16px;display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(380px,1fr))}
+.cards{grid-column:1/-1;display:flex;gap:12px;flex-wrap:wrap}
+.card{background:#fff;border-radius:10px;padding:14px;box-shadow:0 1px 3px #0002}
+.stat{flex:1;min-width:120px;text-align:center}.stat b{font-size:26px;display:block;color:#0b4f8a}
+h2{margin:0 0 10px;font-size:16px}table{width:100%;border-collapse:collapse;font-size:13px}
+td,th{padding:6px;border-bottom:1px solid #e3e8ee;text-align:left}tr.sel{background:#e8f1fb}.click{cursor:pointer}
+.tag{padding:2px 8px;border-radius:10px;font-size:11px;background:#ddd}.aberto{background:#ffd9d9}.em_atendimento{background:#fff0c2}.resolvido{background:#d4f5dc}
+#chat{height:240px;overflow-y:auto;background:#efeae2;border-radius:8px;padding:8px;display:flex;flex-direction:column;gap:4px;margin-bottom:8px}
+.m{max-width:80%;padding:5px 9px;border-radius:8px;font-size:13px;white-space:pre-wrap}
+.client{align-self:flex-start;background:#fff}.bot{align-self:flex-start;background:#eee;color:#555}.agent{align-self:flex-end;background:#cfe9ff}
+form{display:flex;gap:6px}input{flex:1;padding:8px}button,select{padding:6px 10px;cursor:pointer}
+</style></head><body>
+<header><b>💧 Lago Azul — Painel Administrativo</b><a href="/whatsapp.html" target="_blank" style="color:#fff">Abrir simulador ↗</a></header>
+<main>
+<div class="cards" id="stats"></div>
+<div class="card"><h2>Tickets</h2><table id="tk"></table></div>
+<div class="card"><h2>Conversas <small id="cur"></small></h2><table id="cv"></table><div id="chat"></div>
+<form id="rf"><input id="rt" placeholder="Responder como atendente..."><button>Enviar</button></form></div>
+<div class="card"><h2>Pedidos</h2><table id="od"></table></div>
+</main>
+<script>
+const $=id=>document.getElementById(id),esc=s=>String(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const j=u=>fetch(u).then(r=>r.json());let cur=null;
+const ST={aberto:'Aberto',em_atendimento:'Em atendimento',resolvido:'Resolvido'};
+async function refresh(){
+  const [s,tk,cv,od]=await Promise.all([j('/api/admin/stats'),j('/api/admin/tickets'),j('/api/admin/conversations'),j('/api/admin/orders')]);
+  $('stats').innerHTML=[['Conversas',s.conversas],['Mensagens',s.mensagens],['Tickets abertos',s.ticketsAbertos],['Em atendimento',s.ticketsEmAtendimento],['Resolvidos',s.ticketsResolvidos],['Pedidos',s.pedidos]].map(([k,v])=>`<div class="card stat"><b>${v}</b>${k}</div>`).join('');
+  $('tk').innerHTML='<tr><th>ID</th><th>Cliente</th><th>Tipo</th><th>Status</th></tr>'+(tk.map(t=>`<tr><td>${t.id}</td><td>${esc(t.name)}<br><small>${esc(t.summary)}</small></td><td>${t.type}</td><td><select onchange="setSt('${t.id}',this.value)">${Object.keys(ST).map(k=>`<option value="${k}" ${k==t.status?'selected':''}>${ST[k]}</option>`).join('')}</select></td></tr>`).join('')||'<tr><td colspan=4>Nenhum ticket ainda — converse pelo simulador.</td></tr>');
+  $('cv').innerHTML='<tr><th>Cliente</th><th>Msgs</th><th>Última</th></tr>'+(cv.map(c=>`<tr class="click ${c.phone==cur?'sel':''}" onclick="sel('${c.phone}')"><td>${esc(c.name)}<br><small>${c.phone}</small></td><td>${c.total}</td><td>${esc(c.last.text.slice(0,30))}…</td></tr>`).join('')||'<tr><td colspan=3>Sem conversas.</td></tr>');
+  $('od').innerHTML='<tr><th>Pedido</th><th>Cliente</th><th>Status</th><th>Total</th></tr>'+od.map(o=>`<tr><td>${o.id}</td><td>${esc(o.cliente)}</td><td><span class="tag">${o.status}</span></td><td>R$ ${o.total.toFixed(2).replace('.',',')}</td></tr>`).join('');
+  if(cur)loadChat();
+}
+async function loadChat(){const ms=await j('/api/chat/'+cur);$('cur').textContent='— '+cur;$('chat').innerHTML=ms.map(m=>`<div class="m ${m.from}">${esc(m.text)}</div>`).join('');$('chat').scrollTop=1e9}
+const sel=p=>{cur=p;refresh()};
+const setSt=(id,status)=>fetch('/api/admin/tickets/'+id,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({status})}).then(refresh);
+$('rf').onsubmit=async e=>{e.preventDefault();if(!cur||!$('rt').value.trim())return;
+  await fetch(`/api/admin/conversations/${cur}/reply`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:$('rt').value})});$('rt').value='';refresh()};
+refresh();setInterval(refresh,3000);
+</script></body></html>
