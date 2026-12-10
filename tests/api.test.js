@@ -55,3 +55,71 @@ test('contratos administrativos rejeitam zonas e UF inválidas', async () => {
 test('excluir tarifa inexistente retorna 404', async () => {
   await admin('delete', '/api/admin/meta-prices/999').expect(404);
 });
+
+test('cliente pode ser cadastrado, editado e excluído', async () => {
+  const created = await admin('post', '/api/admin/customers').send({
+    name: 'Cliente Novo', phone: '(11) 97777-1234', cnpj: '00.000.000/0001-00'
+  }).expect(201);
+  expect(created.body.phone).toBe('5511977771234');
+  await admin('patch', `/api/admin/customers/${created.body.id}`).send({ name: 'Cliente Editado', phone: '1133334444' }).expect(200);
+  await admin('delete', `/api/admin/customers/${created.body.id}`).expect(200);
+});
+
+test('cliente rejeita telefone brasileiro inválido', async () => {
+  await admin('post', '/api/admin/customers').send({ name: 'Inválido', phone: '123' }).expect(400);
+  await admin('post', '/api/admin/customers').send({ name: 'Inválido', phone: '5511777' }).expect(400);
+});
+
+test('vendedor pode ser cadastrado, editado e excluído', async () => {
+  const created = await admin('post', '/api/admin/sellers').send({
+    name: 'Novo Vendedor', phone: '11966665555', zones: ['Jundiaí']
+  }).expect(201);
+  expect(created.body.phone).toBe('5511966665555');
+  await admin('patch', `/api/admin/sellers/${created.body.id}`).send({
+    name: 'Vendedor Editado', phone: '5511966665555', zones: ['Jundiaí'], active: false
+  }).expect(200);
+  await admin('delete', `/api/admin/sellers/${created.body.id}`).expect(200);
+});
+
+test('zona pode ser cadastrada, renomeada e excluída', async () => {
+  const created = await admin('post', '/api/admin/zones').send({ name: 'Mogi Guaçu', state: 'SP' }).expect(201);
+  await admin('patch', `/api/admin/zones/${created.body.id}`).send({ name: 'Mogi Mirim', state: 'SP' }).expect(200);
+  await admin('delete', `/api/admin/zones/${created.body.id}`).expect(200);
+});
+
+test('tarifa pode ser cadastrada, editada e excluída', async () => {
+  const created = await admin('post', '/api/admin/meta-prices').send({
+    category: 'Teste', description: 'Tarifa de teste', price: 0.04
+  }).expect(201);
+  await admin('patch', `/api/admin/meta-prices/${created.body.id}`).send({ price: 0.05 }).expect(200);
+  await admin('delete', `/api/admin/meta-prices/${created.body.id}`).expect(200);
+});
+
+test('campanha é registrada em modo simulação', async () => {
+  const campaign = await admin('post', '/api/admin/campaigns').send({
+    customerIds: [1, 2], message: 'Mensagem demonstrativa'
+  }).expect(201);
+  expect(campaign.body.mode).toBe('simulação');
+  expect(campaign.body.recipients).toBe(2);
+  expect(db.conversations['5511999990001'].at(-1).text).toContain('SIMULAÇÃO DE CAMPANHA');
+});
+
+test('resposta de atendente pausa o bot e resolução retoma', async () => {
+  const phone = '5511999990003';
+  await say(phone, 'oi'); await say(phone, '1'); await say(phone, '1');
+  await admin('post', `/api/admin/conversations/${phone}/reply`).send({ text: 'Olá!' }).expect(200);
+  expect(db.sessions[phone].paused).toBe(true);
+  const ticket = db.tickets.find(t => t.phone === phone);
+  await admin('patch', `/api/admin/tickets/${ticket.id}`).send({ status: 'resolvido' }).expect(200);
+  expect(db.sessions[phone].paused).toBe(false);
+});
+
+test('estatísticas separam mensagens enviadas e campanhas simuladas', async () => {
+  await say('5511999990001', 'oi');
+  await admin('post', '/api/admin/conversations/5511999990001/reply').send({ text: 'Resposta' }).expect(200);
+  await admin('post', '/api/admin/campaigns').send({ customerIds: [1], message: 'Campanha' }).expect(201);
+  const stats = (await admin('get', '/api/admin/stats')).body;
+  expect(stats.mensagensBot).toBeGreaterThan(0);
+  expect(stats.mensagensAtendente).toBe(1);
+  expect(stats.mensagensSimuladas).toBe(1);
+});

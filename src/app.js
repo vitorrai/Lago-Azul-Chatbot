@@ -5,7 +5,8 @@ const session = require('express-session');
 const helmet = require('helmet');
 const { rateLimit } = require('express-rate-limit');
 const db = require('./data');
-const { handleMessage, log } = require('./bot');
+const { handleMessage, log, pauseAutoReplies, resumeAutoReplies } = require('./bot');
+const { normalizeBrazilianPhone } = require('./phone');
 
 const app = express();
 const IDLE_MS = 30 * 60 * 1000;
@@ -137,19 +138,33 @@ app.post('/api/auth/logout', requireAdmin, requireCsrf, (req, res) => {
   });
 });
 
-// Rotas públicas do simulador. Informações sensíveis de cadastro não são expostas.
-app.get('/api/customers', (_, res) => res.json(db.customers.map(({ id, name, phone }) => ({ id, name, phone }))));
-app.post('/api/chat', chatLimiter, (req, res) => {
+// Rotas do simulador. Em produção, o acesso ao chat exige uma sessão administrativa.
+if (isProduction) app.get('/api/customers', requireAdmin, (_, res) => res.json(db.customers.map(({ id, name, phone }) => ({ id, name, phone }))));
+else app.get('/api/customers', (_, res) => res.json(db.customers.map(({ id, name, phone }) => ({ id, name, phone }))));
+
+if (isProduction) app.post('/api/chat', chatLimiter, requireAdmin, requireCsrf, (req, res) => {
   try {
     const replies = handleMessage(req.body.phone, req.body.text);
     res.json({ replies });
   } catch (e) { res.status(400).json({ error: e.message }); }
 });
-app.get('/api/chat/:phone', (req, res) => {
-  const phone = String(req.params.phone || '');
-  if (!/^\+?\d{8,15}$/.test(phone)) return res.status(400).json({ error: 'Telefone inválido.' });
-  res.json(db.conversations[phone] || []);
+else app.post('/api/chat', chatLimiter, (req, res) => {
+  try {
+    const replies = handleMessage(req.body.phone, req.body.text);
+    res.json({ replies });
+  } catch (e) { res.status(400).json({ error: e.message }); }
 });
+const chatHistoryHandler = (req, res) => {
+  const phone = String(req.params.phone || '');
+  try {
+    const normalized = normalizeBrazilianPhone(phone);
+    res.json(db.conversations[normalized] || []);
+  } catch (_) {
+    res.status(400).json({ error: 'Telefone inválido.' });
+  }
+};
+if (isProduction) app.get('/api/chat/:phone', requireAdmin, chatHistoryHandler);
+else app.get('/api/chat/:phone', chatHistoryHandler);
 
 // Todas as rotas administrativas abaixo exigem login e sessão válida.
 app.use('/api/admin', requireAdmin);
@@ -160,7 +175,9 @@ app.use('/api/admin', (req, res, next) => {
 
 const nextId = list => list.reduce((max, item) => Math.max(max, Number(item.id) || 0), 0) + 1;
 const validText = (v, max = 120) => typeof v === 'string' && v.trim().length > 0 && v.trim().length <= max;
-const normalizePhone = v => String(v || '').replace(/\D/g, '');
+const normalizePhone = v => {
+  try { return normalizeBrazilianPhone(v); } catch (_) { return null; }
+};
 const BRAZILIAN_STATES = new Set(['AC', 'AL', 'AP', 'AM', 'BA', 'CE', 'DF', 'ES', 'GO', 'MA', 'MT', 'MS', 'MG', 'PA', 'PB', 'PR', 'PE', 'PI', 'RJ', 'RN', 'RS', 'RO', 'RR', 'SC', 'SP', 'SE', 'TO']);
 const validSellerZones = zones => Array.isArray(zones) && zones.length > 0 && new Set(zones).size === zones.length && zones.every(name => db.zones.some(zone => zone.name === name));
 
@@ -171,10 +188,17 @@ app.get('/api/admin/overview', (_, res) => {
     total: msgs.length, last: msgs[msgs.length - 1], state: (db.sessions[phone] || {}).state
   }));
   const orders = db.orders.map(o => ({ ...o, cliente: (db.customers.find(c => c.id === o.customerId) || {}).name || 'Não identificado' }));
+  const allMessages = Object.values(db.conversations).flat();
+  const mensagensBot = allMessages.filter(m => m.from === 'bot' && !m.text.startsWith('[SIMULAÇÃO DE CAMPANHA]')).length;
+  const mensagensAtendente = allMessages.filter(m => m.from === 'agent').length;
+  const mensagensSimuladas = allMessages.filter(m => m.from === 'bot' && m.text.startsWith('[SIMULAÇÃO DE CAMPANHA]')).length;
   res.json({
     stats: {
       conversas: conversations.length,
       mensagens: Object.values(db.conversations).reduce((n, m) => n + m.length, 0),
+      mensagensBot,
+      mensagensAtendente,
+      mensagensSimuladas,
       ticketsAbertos: db.tickets.filter(t => t.status === 'aberto').length,
       ticketsEmAtendimento: db.tickets.filter(t => t.status === 'em_atendimento').length,
       ticketsResolvidos: db.tickets.filter(t => t.status === 'resolvido').length,
@@ -185,33 +209,48 @@ app.get('/api/admin/overview', (_, res) => {
     campaigns: db.campaigns
   });
 });
-app.get('/api/admin/stats', (_, res) => res.json({
-  conversas: Object.keys(db.conversations).length,
-  mensagens: Object.values(db.conversations).reduce((n, m) => n + m.length, 0),
-  ticketsAbertos: db.tickets.filter(t => t.status === 'aberto').length,
-  ticketsEmAtendimento: db.tickets.filter(t => t.status === 'em_atendimento').length,
-  ticketsResolvidos: db.tickets.filter(t => t.status === 'resolvido').length,
-  pedidos: db.orders.length, clientes: db.customers.length
-}));
+app.get('/api/admin/stats', (_, res) => {
+  const allMessages = Object.values(db.conversations).flat();
+  res.json({
+    conversas: Object.keys(db.conversations).length,
+    mensagens: allMessages.length,
+    mensagensBot: allMessages.filter(m => m.from === 'bot' && !m.text.startsWith('[SIMULAÇÃO DE CAMPANHA]')).length,
+    mensagensAtendente: allMessages.filter(m => m.from === 'agent').length,
+    mensagensSimuladas: allMessages.filter(m => m.from === 'bot' && m.text.startsWith('[SIMULAÇÃO DE CAMPANHA]')).length,
+    ticketsAbertos: db.tickets.filter(t => t.status === 'aberto').length,
+    ticketsEmAtendimento: db.tickets.filter(t => t.status === 'em_atendimento').length,
+    ticketsResolvidos: db.tickets.filter(t => t.status === 'resolvido').length,
+    pedidos: db.orders.length, clientes: db.customers.length
+  });
+});
 app.get('/api/admin/conversations', (_, res) => res.json(Object.entries(db.conversations).map(([phone, msgs]) => ({
   phone, name: (db.customers.find(c => c.phone === phone) || {}).name || 'Não identificado',
   total: msgs.length, last: msgs[msgs.length - 1], state: (db.sessions[phone] || {}).state
 }))));
-app.get('/api/admin/conversations/:phone', (req, res) => res.json(db.conversations[req.params.phone] || []));
+app.get('/api/admin/conversations/:phone', (req, res) => {
+  try {
+    const phone = normalizeBrazilianPhone(req.params.phone);
+    res.json(db.conversations[phone] || []);
+  } catch (_) {
+    res.status(400).json({ error: 'Telefone inválido.' });
+  }
+});
 app.get('/api/admin/tickets', (_, res) => res.json(db.tickets));
 app.patch('/api/admin/tickets/:id', (req, res) => {
   const t = db.tickets.find(x => x.id === req.params.id);
   if (!t) return res.status(404).json({ error: 'Ticket não encontrado' });
   if (!['aberto', 'em_atendimento', 'resolvido'].includes(req.body.status)) return res.status(400).json({ error: 'Status inválido' });
   t.status = req.body.status;
+  if (t.status === 'resolvido') resumeAutoReplies(t.phone);
   res.json(t);
 });
 app.post('/api/admin/conversations/:phone/reply', (req, res) => {
   const text = String(req.body.text || '').trim();
   if (!text || text.length > 2000) return res.status(400).json({ error: 'A resposta deve ter entre 1 e 2000 caracteres.' });
-  const phone = String(req.params.phone || '');
-  if (!/^\+?\d{8,15}$/.test(phone)) return res.status(400).json({ error: 'Telefone inválido.' });
+  let phone;
+  try { phone = normalizeBrazilianPhone(req.params.phone); } catch (_) { return res.status(400).json({ error: 'Telefone inválido.' }); }
   log(phone, 'agent', text);
+  pauseAutoReplies(phone);
   res.json({ ok: true });
 });
 app.get('/api/admin/orders', (_, res) => res.json(db.orders.map(o => ({ ...o, cliente: (db.customers.find(c => c.id === o.customerId) || {}).name || 'Não identificado' }))));
@@ -220,7 +259,7 @@ app.get('/api/admin/orders', (_, res) => res.json(db.orders.map(o => ({ ...o, cl
 app.post('/api/admin/customers', (req, res) => {
   const { name, phone, cnpj } = req.body;
   const digits = normalizePhone(phone);
-  if (!validText(name, 120) || digits.length < 10 || digits.length > 15) return res.status(400).json({ error: 'Informe nome e telefone válidos.' });
+  if (!validText(name, 120) || !digits) return res.status(400).json({ error: 'Informe nome e telefone brasileiros válidos.' });
   if (db.customers.some(c => c.phone === digits)) return res.status(409).json({ error: 'Este telefone já está cadastrado.' });
   const customer = { id: nextId(db.customers), name: name.trim(), phone: digits, cnpj: validText(cnpj, 24) ? cnpj.trim() : '' };
   db.customers.push(customer); res.status(201).json(customer);
@@ -228,8 +267,9 @@ app.post('/api/admin/customers', (req, res) => {
 app.patch('/api/admin/customers/:id', (req, res) => {
   const c = db.customers.find(x => x.id === Number(req.params.id));
   if (!c) return res.status(404).json({ error: 'Cliente não encontrado.' });
-  const name = req.body.name ?? c.name, phone = req.body.phone ? normalizePhone(req.body.phone) : c.phone;
-  if (!validText(name, 120) || phone.length < 10 || phone.length > 15) return res.status(400).json({ error: 'Dados inválidos.' });
+  const name = req.body.name ?? c.name;
+  const phone = req.body.phone !== undefined ? normalizePhone(req.body.phone) : c.phone;
+  if (!validText(name, 120) || !phone) return res.status(400).json({ error: 'Dados inválidos.' });
   if (db.customers.some(x => x.id !== c.id && x.phone === phone)) return res.status(409).json({ error: 'Telefone já cadastrado.' });
   c.name = name.trim(); c.phone = phone; if (req.body.cnpj !== undefined) c.cnpj = String(req.body.cnpj).slice(0, 24);
   res.json(c);
@@ -255,18 +295,22 @@ app.patch('/api/admin/zones/:id', (req, res) => {
   if (db.zones.some(x => x.id !== z.id && x.name.toLowerCase() === name.toLowerCase())) return res.status(409).json({ error: 'Zona já cadastrada.' });
   z.name = name; z.state = state;
   db.sellers.forEach(s => { s.zones = s.zones.map(n => n === oldName ? name : n); });
-  Object.values(db.sessions).forEach(s => { if (s.city?.name === oldName) s.city.name = name; });
+  Object.values(db.sessions).forEach(s => { if (s.city === oldName) s.city = name; });
   res.json(z);
 });
 app.delete('/api/admin/zones/:id', (req, res) => {
   const z = db.zones.find(x => x.id === Number(req.params.id));
   if (!z) return res.status(404).json({ error: 'Zona não encontrada.' });
   if (db.sellers.some(s => s.zones.includes(z.name))) return res.status(409).json({ error: 'Remova a associação com vendedores antes de excluir.' });
-  db.zones = db.zones.filter(x => x.id !== z.id); res.json({ ok: true });
+  db.zones = db.zones.filter(x => x.id !== z.id);
+  Object.values(db.sessions).forEach(s => {
+    if (s.city === z.name) { s.city = null; s.state = 'city'; s.paused = false; }
+  });
+  res.json({ ok: true });
 });
 app.post('/api/admin/sellers', (req, res) => {
   const { name, phone, zones } = req.body, digits = normalizePhone(phone);
-  if (!validText(name, 100) || digits.length < 10 || digits.length > 15 || !validSellerZones(zones)) return res.status(400).json({ error: 'Informe nome, telefone e ao menos uma zona válida.' });
+  if (!validText(name, 100) || !digits || !validSellerZones(zones)) return res.status(400).json({ error: 'Informe nome, telefone brasileiro e ao menos uma zona válida.' });
   const seller = { id: nextId(db.sellers), name: name.trim(), phone: digits, zones, active: true }; db.sellers.push(seller); res.status(201).json(seller);
 });
 app.patch('/api/admin/sellers/:id', (req, res) => {
@@ -274,7 +318,7 @@ app.patch('/api/admin/sellers/:id', (req, res) => {
   if (!s) return res.status(404).json({ error: 'Vendedor não encontrado.' });
   const name = String(req.body.name ?? s.name).trim(), phone = req.body.phone ? normalizePhone(req.body.phone) : s.phone;
   const zones = req.body.zones ?? s.zones;
-  if (!validText(name, 100) || phone.length < 10 || phone.length > 15 || !validSellerZones(zones)) return res.status(400).json({ error: 'Dados inválidos.' });
+  if (!validText(name, 100) || !phone || !validSellerZones(zones)) return res.status(400).json({ error: 'Dados inválidos.' });
   s.name = name; s.phone = phone; s.zones = zones; if (req.body.active !== undefined) s.active = Boolean(req.body.active); res.json(s);
 });
 app.delete('/api/admin/sellers/:id', (req, res) => {
