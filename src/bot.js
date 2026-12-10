@@ -1,18 +1,14 @@
 const db = require('./data');
-const brl = v => 'R$ ' + v.toFixed(2).replace('.', ',');
+const brl = v => 'R$ ' + Number(v).toFixed(2).replace('.', ',');
 const norm = s => String(s).trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 
-// Cidades atendidas e vendedor responsável (fictícios)
-const CITIES = [
-  { name: 'Jundiaí', seller: 'Carlos', phone: '5511988880001' },
-  { name: 'Campinas', seller: 'Mariana', phone: '5519988880002' },
-  { name: 'Itatiba', seller: 'Rafael', phone: '5511988880003' },
-  { name: 'Louveira', seller: 'Fernanda', phone: '5519988880004' },
-  { name: 'Vinhedo', seller: 'Ricardo', phone: '5519988880005' }
-];
+const getCities = () => db.zones.map(zone => {
+  const seller = db.sellers.find(s => s.active && s.zones.includes(zone.name));
+  return { name: zone.name, seller: seller?.name || 'Equipe Geral', phone: seller?.phone || '5511900000000' };
+});
 const fmtPhone = p => `+${p.slice(0, 2)} (${p.slice(2, 4)}) ${p.slice(4, 9)}-${p.slice(9)}`;
-const CITY_LIST = 'Olá! Bem-vindo à *Lago Azul Distribuição* 💧\nPara começar, selecione a sua cidade (digite o número):\n' +
-  CITIES.map((c, i) => `${i + 1}️⃣ ${c.name}`).join('\n');
+const cityList = () => 'Olá! Bem-vindo à *Lago Azul Distribuição* 💧\nPara começar, selecione a sua cidade (digite o número):\n' +
+  getCities().map((c, i) => `${i + 1}️⃣ ${c.name}`).join('\n');
 const menuFor = city => `Ótimo! Atendimento para *${city.name}*.\nO que você precisa?\n1️⃣ Falar com vendedor\n2️⃣ Ver catálogo\n\n(Digite *cidade* para trocar de cidade)`;
 
 const log = (phone, from, text) => {
@@ -29,16 +25,23 @@ function openTicket(phone, type, summary) {
 }
 
 function respond(phone, text) {
+  const cities = getCities();
   const fresh = !db.sessions[phone];
-  const s = db.sessions[phone] = db.sessions[phone] || { state: 'city' };
+  const s = db.sessions[phone] = db.sessions[phone] || { state: 'city', lastActivityAt: Date.now() };
   const t = norm(text);
-
-  if (fresh) return [CITY_LIST]; // primeira mensagem: sempre pergunta a cidade
-  if (t === 'cidade') { s.state = 'city'; s.city = null; return [CITY_LIST]; }
+  // Sessões de conversa expiram após 24 horas sem interação (configuração demonstrativa).
+  if (!fresh && Date.now() - (s.lastActivityAt || 0) > 24 * 60 * 60 * 1000) {
+    delete db.sessions[phone];
+    db.sessions[phone] = { state: 'city', lastActivityAt: Date.now() };
+    return [cityList()];
+  }
+  s.lastActivityAt = Date.now();
+  if (fresh) return [cityList()];
+  if (t === 'cidade') { s.state = 'city'; s.city = null; return [cityList()]; }
 
   if (s.state === 'city') {
-    const city = CITIES[Number(t) - 1] || CITIES.find(c => norm(c.name) === t);
-    if (!city) return ['Não encontrei essa cidade 😅\n\n' + CITY_LIST];
+    const city = cities[Number(t) - 1] || cities.find(c => norm(c.name) === t);
+    if (!city) return ['Não encontrei essa cidade 😅\n\n' + cityList()];
     s.city = city; s.state = 'menu';
     return [menuFor(city)];
   }
@@ -56,9 +59,11 @@ function respond(phone, text) {
 
 function handleMessage(phone, text) {
   if (!phone || !String(text || '').trim()) throw new Error('phone e text são obrigatórios');
-  log(phone, 'client', text);
-  const replies = respond(phone, text);
+  if (String(phone).length > 20 || !/^\+?\d{8,15}$/.test(String(phone))) throw new Error('Telefone inválido');
+  if (String(text).length > 2000) throw new Error('Mensagem muito longa');
+  log(phone, 'client', String(text).trim());
+  const replies = respond(phone, String(text).trim());
   replies.forEach(r => log(phone, 'bot', r));
   return replies;
 }
-module.exports = { handleMessage, CITIES, log };
+module.exports = { handleMessage, getCities, log };
