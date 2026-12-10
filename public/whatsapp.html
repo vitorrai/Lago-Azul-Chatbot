@@ -19,20 +19,35 @@ button{background:#075e54;color:#fff;border:0;border-radius:20px;padding:0 16px;
 const $=id=>document.getElementById(id), esc=s=>s.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
 const fmt=s=>esc(s).replace(/\*(.+?)\*/g,'<b>$1</b>');
 const lbl={client:'Você',bot:'Assistente',agent:'Atendente'};
+let csrf=null;
 async function init(){
-  const cs=await (await fetch('/api/customers')).json();
+  try {
+    const me=await fetch('/api/auth/me',{credentials:'same-origin'});
+    if(me.ok){const auth=await me.json();csrf=auth.csrfToken||null;}
+  } catch {}
+  const response=await fetch('/api/customers',{credentials:'same-origin'});
+  if(response.status===401){document.body.innerHTML='<p style="padding:20px">Faça login no <a href="/admin.html">painel administrativo</a> para usar o simulador em produção.</p>';return;}
+  const cs=await response.json();
   $('who').innerHTML=cs.map(c=>`<option value="${c.phone}">${esc(c.name)} (${c.phone})</option>`).join('')+'<option value="5500000000000">Número desconhecido</option>';
   load();setInterval(load,2000);
 }
 async function load(){
-  const ms=await (await fetch('/api/chat/'+$('who').value)).json(), box=$('msgs');
+  const ms=await (await fetch('/api/chat/'+encodeURIComponent($('who').value),{credentials:'same-origin'})).json(), box=$('msgs');
   const atBottom=box.scrollTop+box.clientHeight>=box.scrollHeight-40;
   box.innerHTML=ms.map(m=>`<div class="m ${m.from}"><i>${lbl[m.from]}</i>${fmt(m.text)}</div>`).join('');
   if(atBottom)box.scrollTop=box.scrollHeight;
 }
 $('who').onchange=load;
-$('f').onsubmit=async e=>{e.preventDefault();const text=$('t').value.trim();if(!text)return;$('t').value='';
-  await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({phone:$('who').value,text})});
-  await load();$('msgs').scrollTop=1e9};
+$('f').onsubmit=async e=>{e.preventDefault();const input=$('t'),text=input.value.trim();if(!text)return;
+  const headers={'Content-Type':'application/json'};
+  if(csrf)headers['X-CSRF-Token']=csrf;
+  try {
+    const response=await fetch('/api/chat',{method:'POST',headers,credentials:'same-origin',body:JSON.stringify({phone:$('who').value,text})});
+    const body=await response.json();
+    if(!response.ok)throw new Error(body.error||'Não foi possível enviar.');
+    input.value='';
+    await load();$('msgs').scrollTop=1e9;
+  } catch(err) { alert(err.message); }
+};
 init();
 </script></body></html>
