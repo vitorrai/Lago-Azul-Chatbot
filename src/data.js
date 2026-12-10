@@ -45,6 +45,8 @@ const seed = () => ({
   ],
   conversations: {},
   sessions: {},
+  sellerAssignments: {},
+  sellerRoundRobin: {},
   tickets: [],
   campaigns: []
 });
